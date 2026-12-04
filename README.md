@@ -1,7 +1,7 @@
 # xmip-core-prepare-rpgp
 
 The rpgp OpenPGP engine, a technology of
-[xmip-core-prepare](https://github.com/IlleNilsson/xmip-core-prepare): the
+[xmip-core-prepare](https://github.com/xmip-io/xmip-core-prepare): the
 first engine Encryption and Signature choose among for OpenPGP (RFC 9580),
 by a step's `engine = "rpgp"`. `rpgp` (MIT or Apache-2.0) reads and writes a
 message a piece at a time, its packets cut into partial bodies: Encryption
@@ -17,4 +17,4 @@ address reached.
 ## Verification
 
 The included workflow is manual-only and calls the versioned shared workflow at
-`IlleNilsson/.github@v1`.
+`xmip-io/.github@v1`.

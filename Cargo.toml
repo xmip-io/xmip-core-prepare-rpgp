@@ -3,7 +3,7 @@ name = "xmip-core-prepare-rpgp"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-prepare-rpgp"
+repository = "https://github.com/xmip-io/xmip-core-prepare-rpgp"
 description = "The rpgp OpenPGP engine: a Stream decrypted, encrypted, signed and verified as it streams, keys from files, nothing looked up over a network. A xmip-core-prepare technology."
 publish.workspace = true
 
