@@ -156,17 +156,17 @@ fn message<'a>(
     key: Option<&SignedSecretKey>,
 ) -> Result<Message<'a>, PrepareError> {
     let (mut message, _) = Message::from_reader(Source(BufReader::new(input)))
-        .map_err(|failed| refused(format!("the Stream is no OpenPGP message: {failed}")))?;
+        .map_err(|failed| refused(format_args!("the Stream is no OpenPGP message: {failed}")))?;
     if message.is_encrypted() {
         let key = key.ok_or_else(|| refused("the message is encrypted; Encryption decrypts it"))?;
         message = message
             .decrypt(&Password::empty(), key)
-            .map_err(|failed| refused(format!("the message is not for this key: {failed}")))?;
+            .map_err(|failed| refused(format_args!("the message is not for this key: {failed}")))?;
     }
     if message.is_compressed() {
-        message = message
-            .decompress()
-            .map_err(|failed| refused(format!("the message cannot be decompressed: {failed}")))?;
+        message = message.decompress().map_err(|failed| {
+            refused(format_args!("the message cannot be decompressed: {failed}"))
+        })?;
     }
     Ok(message)
 }
