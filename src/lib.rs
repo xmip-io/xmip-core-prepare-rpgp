@@ -29,6 +29,7 @@ use prepare::{Direction, Prepare, PrepareError};
 use rand::thread_rng;
 
 /// The engine, as a step's `engine` names it: `rpgp`.
+#[derive(Debug)]
 pub struct Rpgp;
 
 const NAME: &str = "rpgp";
@@ -42,14 +43,22 @@ impl ProtectionEngine for Rpgp {
         "openpgp"
     }
 
-    fn encryption(&self, direction: Direction, keys: &Keys) -> Result<Box<dyn Prepare>, String> {
+    fn encryption(
+        &self,
+        direction: Direction,
+        keys: &Keys,
+    ) -> Result<Box<dyn Prepare>, PrepareError> {
         Ok(match direction {
             Direction::Inward => Box::new(Decrypting(secret(keys)?)),
             Direction::Outward => Box::new(Encrypting(public(keys)?)),
         })
     }
 
-    fn signature(&self, direction: Direction, keys: &Keys) -> Result<Box<dyn Prepare>, String> {
+    fn signature(
+        &self,
+        direction: Direction,
+        keys: &Keys,
+    ) -> Result<Box<dyn Prepare>, PrepareError> {
         Ok(match direction {
             Direction::Inward => Box::new(Verifying(public(keys)?)),
             Direction::Outward => Box::new(Signing(secret(keys)?)),
@@ -57,57 +66,57 @@ impl ProtectionEngine for Rpgp {
     }
 }
 
-fn opened(place: &Path) -> Result<BufReader<File>, String> {
+fn opened(place: &Path) -> Result<BufReader<File>, PrepareError> {
     File::open(place).map(BufReader::new).map_err(|failed| {
-        format!(
-            "{NAME}: the key '{}' cannot be read: {failed}",
+        refused(format_args!(
+            "the key '{}' cannot be read: {failed}",
             place.display()
-        )
+        ))
     })
 }
 
 /// This end's own key, its bindings checked.
-fn secret(keys: &Keys) -> Result<SignedSecretKey, String> {
+fn secret(keys: &Keys) -> Result<SignedSecretKey, PrepareError> {
     let place = keys
         .own
         .as_deref()
-        .ok_or_else(|| format!("{NAME}: no key is named"))?;
+        .ok_or_else(|| refused("no key is named"))?;
     let (key, _) = SignedSecretKey::from_reader_single(opened(place)?).map_err(|failed| {
-        format!(
-            "{NAME}: '{}' is no OpenPGP private key: {failed}",
+        refused(format_args!(
+            "'{}' is no OpenPGP private key: {failed}",
             place.display()
-        )
+        ))
     })?;
-    key.verify_bindings().map_err(|failed| {
-        format!(
-            "{NAME}: '{}' does not hold together: {failed}",
-            place.display()
-        )
-    })?;
+    held_together(place, key.verify_bindings())?;
     Ok(key)
 }
 
 /// The far ends' keys, each's bindings checked.
-fn public(keys: &Keys) -> Result<Vec<SignedPublicKey>, String> {
+fn public(keys: &Keys) -> Result<Vec<SignedPublicKey>, PrepareError> {
     keys.theirs
         .iter()
         .map(|place| {
             let (key, _) =
                 SignedPublicKey::from_reader_single(opened(place)?).map_err(|failed| {
-                    format!(
-                        "{NAME}: '{}' is no OpenPGP public key: {failed}",
+                    refused(format_args!(
+                        "'{}' is no OpenPGP public key: {failed}",
                         place.display()
-                    )
+                    ))
                 })?;
-            key.verify_bindings().map_err(|failed| {
-                format!(
-                    "{NAME}: '{}' does not hold together: {failed}",
-                    place.display()
-                )
-            })?;
+            held_together(place, key.verify_bindings())?;
             Ok(key)
         })
         .collect()
+}
+
+/// What checking the bindings of the key at `place` concluded, in words.
+fn held_together(place: &Path, checked: pgp::errors::Result<()>) -> Result<(), PrepareError> {
+    checked.map_err(|failed| {
+        refused(format_args!(
+            "'{}' does not hold together: {failed}",
+            place.display()
+        ))
+    })
 }
 
 fn refused(why: impl fmt::Display) -> PrepareError {
@@ -147,17 +156,17 @@ fn message<'a>(
     key: Option<&SignedSecretKey>,
 ) -> Result<Message<'a>, PrepareError> {
     let (mut message, _) = Message::from_reader(Source(BufReader::new(input)))
-        .map_err(|failed| refused(format!("the Stream is no OpenPGP message: {failed}")))?;
+        .map_err(|failed| refused(format_args!("the Stream is no OpenPGP message: {failed}")))?;
     if message.is_encrypted() {
         let key = key.ok_or_else(|| refused("the message is encrypted; Encryption decrypts it"))?;
         message = message
             .decrypt(&Password::empty(), key)
-            .map_err(|failed| refused(format!("the message is not for this key: {failed}")))?;
+            .map_err(|failed| refused(format_args!("the message is not for this key: {failed}")))?;
     }
     if message.is_compressed() {
-        message = message
-            .decompress()
-            .map_err(|failed| refused(format!("the message cannot be decompressed: {failed}")))?;
+        message = message.decompress().map_err(|failed| {
+            refused(format_args!("the message cannot be decompressed: {failed}"))
+        })?;
     }
     Ok(message)
 }
@@ -278,20 +287,20 @@ mod tests {
             .can_sign(true)
             .can_encrypt(EncryptionCaps::None)
             .primary_user_id(format!("{name} <{name}@example.test>"))
-            .subkeys(vec![encrypting.build().expect("subkey")]);
+            .subkeys(vec![encrypting.build().expect("the subkey should build")]);
         let secret = params
             .build()
-            .expect("parameters")
+            .expect("the parameters should build")
             .generate(thread_rng())
-            .expect("generated");
+            .expect("the key should generate");
         let private = folder.join(format!("{name}.priv"));
         let public = folder.join(format!("{name}.pub"));
         secret
-            .to_writer(&mut File::create(&private).expect("created"))
-            .expect("written");
+            .to_writer(&mut File::create(&private).expect("the key file should be made"))
+            .expect("the private key should be written");
         SignedPublicKey::from(secret)
-            .to_writer(&mut File::create(&public).expect("created"))
-            .expect("written");
+            .to_writer(&mut File::create(&public).expect("the key file should be made"))
+            .expect("the public key should be written");
         (private, public)
     }
 
@@ -313,7 +322,7 @@ mod tests {
                     theirs: vec![public],
                 },
             )
-            .expect("opens");
+            .expect("the engine should open");
         let decrypting = Rpgp
             .encryption(
                 Direction::Inward,
@@ -322,11 +331,12 @@ mod tests {
                     theirs: Vec::new(),
                 },
             )
-            .expect("opens");
-        let sealed = run(&*encrypting, b"<Order>secret</Order>").expect("encrypted");
+            .expect("the engine should open");
+        let sealed =
+            run(&*encrypting, b"<Order>secret</Order>").expect("the message should encrypt");
         assert!(!sealed.windows(6).any(|w| w == b"secret"));
         assert_eq!(
-            run(&*decrypting, &sealed).expect("decrypted"),
+            run(&*decrypting, &sealed).expect("its recipient should decrypt it"),
             b"<Order>secret</Order>"
         );
         let (other, _) = keys(&folder, "other");
@@ -338,7 +348,7 @@ mod tests {
                     theirs: Vec::new(),
                 },
             )
-            .expect("opens");
+            .expect("the engine should open");
         assert!(run(&*stranger, &sealed).is_err(), "not for this key");
     }
 
@@ -354,7 +364,7 @@ mod tests {
                     theirs: Vec::new(),
                 },
             )
-            .expect("opens");
+            .expect("the engine should open");
         let verifying = Rpgp
             .signature(
                 Direction::Inward,
@@ -363,9 +373,12 @@ mod tests {
                     theirs: vec![public],
                 },
             )
-            .expect("opens");
-        let signed = run(&*signing, b"<Order/>").expect("signed");
-        assert_eq!(run(&*verifying, &signed).expect("verified"), b"<Order/>");
+            .expect("the engine should open");
+        let signed = run(&*signing, b"<Order/>").expect("the message should sign");
+        assert_eq!(
+            run(&*verifying, &signed).expect("its signer's signature should verify"),
+            b"<Order/>"
+        );
         let (stranger, _) = keys(&folder, "stranger");
         let foreign = Rpgp
             .signature(
@@ -375,9 +388,9 @@ mod tests {
                     theirs: Vec::new(),
                 },
             )
-            .expect("opens");
-        let forged = run(&*foreign, b"<Order/>").expect("signed");
-        let refused = run(&*verifying, &forged).expect_err("refused");
+            .expect("the engine should open");
+        let forged = run(&*foreign, b"<Order/>").expect("the message should sign");
+        let refused = run(&*verifying, &forged).expect_err("a stranger's signature should refuse");
         assert!(refused.to_string().contains("no signer named"), "{refused}");
     }
 
@@ -385,7 +398,7 @@ mod tests {
     fn a_key_that_is_not_one_is_refused_when_the_step_opens() {
         let folder = Folder::new("rpgp-none");
         let place = folder.join("not-a-key");
-        std::fs::write(&place, b"plain text").expect("written");
+        std::fs::write(&place, b"plain text").expect("the file should be written");
         let refused = Rpgp
             .encryption(
                 Direction::Inward,
@@ -395,7 +408,11 @@ mod tests {
                 },
             )
             .err()
-            .expect("refused");
-        assert!(refused.contains("is no OpenPGP private key"), "{refused}");
+            .expect("a file that holds no key should refuse");
+        assert!(
+            refused.message.starts_with("rpgp: '")
+                && refused.message.contains("is no OpenPGP private key"),
+            "{refused}"
+        );
     }
 }
