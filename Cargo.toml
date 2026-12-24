@@ -16,10 +16,10 @@ path = "src/lib.rs"
 prepare = { workspace = true }
 # OpenPGP in Rust, MIT or Apache-2.0, streamed; without bzip2, which binds
 # a C library and which Xmip's own Compression does not take either.
-pgp = { version = "0.21", default-features = false }
+pgp = { version = "0.23", default-features = false }
 # The randomness rpgp draws its session keys and nonces from: the operating
 # system's, through rand's thread generator, the version rpgp takes.
-rand = "0.8"
+rand = "0.10"
 
 [dev-dependencies]
 # A test's own temporary folder (`file::temporary`); for the tests only.

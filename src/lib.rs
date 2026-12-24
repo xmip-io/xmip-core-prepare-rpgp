@@ -26,7 +26,7 @@ use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::types::{KeyDetails, Password};
 use prepare::protection::{Keys, ProtectionEngine};
 use prepare::{Direction, Prepare, PrepareError};
-use rand::thread_rng;
+use rand::rng;
 
 /// The engine, as a step's `engine` names it: `rpgp`.
 #[derive(Debug)]
@@ -197,8 +197,9 @@ impl Prepare for Encrypting {
         input: &mut (dyn Read + Send),
         output: &mut dyn Write,
     ) -> Result<(), PrepareError> {
+        let mut random = rng();
         let mut builder = MessageBuilder::from_reader("", input)
-            .seipd_v1(thread_rng(), SymmetricKeyAlgorithm::AES256);
+            .seipd_v1(&mut random, SymmetricKeyAlgorithm::AES256);
         for key in &self.0 {
             let encrypting = key
                 .public_subkeys
@@ -206,10 +207,10 @@ impl Prepare for Encrypting {
                 .find(|subkey| subkey.algorithm().can_encrypt())
                 .ok_or_else(|| refused("a recipient's key has no subkey that encrypts"))?;
             builder
-                .encrypt_to_key(thread_rng(), encrypting)
+                .encrypt_to_key(&mut random, encrypting)
                 .map_err(refused)?;
         }
-        builder.to_writer(thread_rng(), output).map_err(refused)
+        builder.to_writer(&mut random, output).map_err(refused)
     }
 }
 
@@ -227,7 +228,7 @@ impl Prepare for Signing {
             Password::empty(),
             HashAlgorithm::Sha256,
         );
-        builder.to_writer(thread_rng(), output).map_err(refused)
+        builder.to_writer(&mut rng(), output).map_err(refused)
     }
 }
 
@@ -291,7 +292,7 @@ mod tests {
         let secret = params
             .build()
             .expect("the parameters should build")
-            .generate(thread_rng())
+            .generate(&mut rng())
             .expect("the key should generate");
         let private = folder.join(format!("{name}.priv"));
         let public = folder.join(format!("{name}.pub"));
