@@ -19,12 +19,13 @@ use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use pgp::composed::{Deserializable, Message, MessageBuilder, SignedPublicKey, SignedSecretKey};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::types::{KeyDetails, Password};
-use prepare::protection::{Keys, ProtectionEngine};
+use prepare::protection::{Keys, Limit, ProtectionEngine};
 use prepare::{Direction, Prepare, PrepareError};
 use rand::rng;
 
@@ -47,9 +48,10 @@ impl ProtectionEngine for Rpgp {
         &self,
         direction: Direction,
         keys: &Keys,
+        limit: Limit,
     ) -> Result<Box<dyn Prepare>, PrepareError> {
         Ok(match direction {
-            Direction::Inward => Box::new(Decrypting(secret(keys)?)),
+            Direction::Inward => Box::new(Decrypting(secret(keys)?, limit)),
             Direction::Outward => Box::new(Encrypting(public(keys)?)),
         })
     }
@@ -58,9 +60,10 @@ impl ProtectionEngine for Rpgp {
         &self,
         direction: Direction,
         keys: &Keys,
+        limit: Limit,
     ) -> Result<Box<dyn Prepare>, PrepareError> {
         Ok(match direction {
-            Direction::Inward => Box::new(Verifying(public(keys)?)),
+            Direction::Inward => Box::new(Verifying(public(keys)?, limit)),
             Direction::Outward => Box::new(Signing(secret(keys)?)),
         })
     }
@@ -125,7 +128,7 @@ fn refused(why: impl fmt::Display) -> PrepareError {
 
 /// The Stream as the parser reads it: buffered, said in a word where it is
 /// printed.
-struct Source<'a>(BufReader<&'a mut (dyn Read + Send)>);
+struct Source<'a>(BufReader<&'a mut (dyn Read + Send)>, &'a AtomicUsize);
 
 impl fmt::Debug for Source<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -135,7 +138,9 @@ impl fmt::Debug for Source<'_> {
 
 impl Read for Source<'_> {
     fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(into)
+        let n = self.0.read(into)?;
+        self.1.fetch_add(n, Ordering::Relaxed);
+        Ok(n)
     }
 }
 
@@ -146,6 +151,7 @@ impl BufRead for Source<'_> {
 
     fn consume(&mut self, amount: usize) {
         self.0.consume(amount);
+        self.1.fetch_add(amount, Ordering::Relaxed);
     }
 }
 
@@ -154,8 +160,9 @@ impl BufRead for Source<'_> {
 fn message<'a>(
     input: &'a mut (dyn Read + Send),
     key: Option<&SignedSecretKey>,
-) -> Result<Message<'a>, PrepareError> {
-    let (mut message, _) = Message::from_reader(Source(BufReader::new(input)))
+    consumed: &'a AtomicUsize,
+) -> Result<(Message<'a>, bool), PrepareError> {
+    let (mut message, _) = Message::from_reader(Source(BufReader::new(input), consumed))
         .map_err(|failed| refused(format_args!("the Stream is no OpenPGP message: {failed}")))?;
     if message.is_encrypted() {
         let key = key.ok_or_else(|| refused("the message is encrypted; Encryption decrypts it"))?;
@@ -163,20 +170,32 @@ fn message<'a>(
             .decrypt(&Password::empty(), key)
             .map_err(|failed| refused(format_args!("the message is not for this key: {failed}")))?;
     }
-    if message.is_compressed() {
+    let compressed = message.is_compressed();
+    if compressed {
         message = message.decompress().map_err(|failed| {
             refused(format_args!("the message cannot be decompressed: {failed}"))
         })?;
     }
-    Ok(message)
+    Ok((message, compressed))
 }
 
-fn copied(from: &mut impl Read, output: &mut dyn Write) -> Result<(), PrepareError> {
+fn copied(
+    from: &mut impl Read,
+    output: &mut dyn Write,
+    compressed: bool,
+    limit: Limit,
+    consumed: &AtomicUsize,
+) -> Result<(), PrepareError> {
+    if compressed {
+        return limit
+            .copy_expanded(from, output, || consumed.swap(0, Ordering::Relaxed))
+            .map_err(refused);
+    }
     std::io::copy(from, output).map_err(refused)?;
     output.flush().map_err(refused)
 }
 
-struct Decrypting(SignedSecretKey);
+struct Decrypting(SignedSecretKey, Limit);
 
 impl Prepare for Decrypting {
     fn prepare(
@@ -184,8 +203,9 @@ impl Prepare for Decrypting {
         input: &mut (dyn Read + Send),
         output: &mut dyn Write,
     ) -> Result<(), PrepareError> {
-        let mut message = message(input, Some(&self.0))?;
-        copied(&mut message, output)
+        let consumed = AtomicUsize::new(0);
+        let (mut message, compressed) = message(input, Some(&self.0), &consumed)?;
+        copied(&mut message, output, compressed, self.1, &consumed)
     }
 }
 
@@ -232,7 +252,7 @@ impl Prepare for Signing {
     }
 }
 
-struct Verifying(Vec<SignedPublicKey>);
+struct Verifying(Vec<SignedPublicKey>, Limit);
 
 impl Prepare for Verifying {
     /// The signed content is written as it is read, and the signature
@@ -243,11 +263,12 @@ impl Prepare for Verifying {
         input: &mut (dyn Read + Send),
         output: &mut dyn Write,
     ) -> Result<(), PrepareError> {
-        let mut message = message(input, None)?;
+        let consumed = AtomicUsize::new(0);
+        let (mut message, compressed) = message(input, None, &consumed)?;
         if !message.is_signed() {
             return Err(refused("the message is not signed"));
         }
-        copied(&mut message, output)?;
+        copied(&mut message, output, compressed, self.1, &consumed)?;
         let signed = self.0.iter().any(|key| {
             message.verify(&key.primary_key).is_ok()
                 || key
@@ -322,6 +343,7 @@ mod tests {
                     own: None,
                     theirs: vec![public],
                 },
+                Limit::new(1, 1),
             )
             .expect("the engine should open");
         let decrypting = Rpgp
@@ -331,6 +353,7 @@ mod tests {
                     own: Some(private),
                     theirs: Vec::new(),
                 },
+                Limit::new(1, 1),
             )
             .expect("the engine should open");
         let sealed =
@@ -348,6 +371,7 @@ mod tests {
                     own: Some(other),
                     theirs: Vec::new(),
                 },
+                Limit::new(1, 1),
             )
             .expect("the engine should open");
         assert!(run(&*stranger, &sealed).is_err(), "not for this key");
@@ -364,6 +388,7 @@ mod tests {
                     own: Some(private),
                     theirs: Vec::new(),
                 },
+                Limit::new(1, 1),
             )
             .expect("the engine should open");
         let verifying = Rpgp
@@ -373,6 +398,7 @@ mod tests {
                     own: None,
                     theirs: vec![public],
                 },
+                Limit::new(1, 1),
             )
             .expect("the engine should open");
         let signed = run(&*signing, b"<Order/>").expect("the message should sign");
@@ -388,6 +414,7 @@ mod tests {
                     own: Some(stranger),
                     theirs: Vec::new(),
                 },
+                Limit::new(1, 1),
             )
             .expect("the engine should open");
         let forged = run(&*foreign, b"<Order/>").expect("the message should sign");
@@ -407,6 +434,7 @@ mod tests {
                     own: Some(place),
                     theirs: Vec::new(),
                 },
+                Limit::new(1, 1),
             )
             .err()
             .expect("a file that holds no key should refuse");
